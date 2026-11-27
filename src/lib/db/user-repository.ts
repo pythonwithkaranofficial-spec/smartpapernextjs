@@ -9,12 +9,16 @@ const ADDITIVE_MIGRATIONS: { name: string; sql: string }[] = [
   { name: 'users.plan_expires_at', sql: `ALTER TABLE users ADD COLUMN plan_expires_at TEXT` },
   { name: 'payments.order_id', sql: `ALTER TABLE payments ADD COLUMN order_id TEXT` },
   { name: 'payments.plan', sql: `ALTER TABLE payments ADD COLUMN plan TEXT` },
+  { name: 'payments.refunded_amount', sql: `ALTER TABLE payments ADD COLUMN refunded_amount REAL DEFAULT 0` },
+  { name: 'payments.refunded_at', sql: `ALTER TABLE payments ADD COLUMN refunded_at TEXT` },
+  { name: 'payments.refund_failed_at', sql: `ALTER TABLE payments ADD COLUMN refund_failed_at TEXT` },
 ];
 
 /**
  * Lazily applies additive schema migrations to existing databases (idempotent).
  * - users.plan_expires_at: expiry for time-limited paid plans (NULL = no expiry).
  * - payments.order_id / payments.plan: which Razorpay order and plan a payment paid for.
+ * - payments.refunded_amount / refunded_at / refund_failed_at: refunds reported by Razorpay.
  */
 export function ensureSchema(): Promise<void> {
   if (!schemaEnsured) {
@@ -35,6 +39,7 @@ export function ensureSchema(): Promise<void> {
 }
 
 export type ApplyPaidPlanResult = 'applied' | 'duplicate';
+export type RecordRefundResult = 'not_found' | 'unchanged' | 'updated';
 
 function isUniqueViolation(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -397,6 +402,115 @@ export class UserRepository {
       throw new DatabaseError(
         `Payment transaction failed: ${err instanceof Error ? err.message : String(err)}`
       );
+    } finally {
+      tx.close();
+    }
+  }
+
+  /**
+   * Records a refund outcome from Razorpay. `refunded_amount` is Razorpay's cumulative
+   * amount actually refunded, so re-delivered or out-of-order events converge (idempotent).
+   *
+   * - outcome 'processed': status becomes REFUNDED (full) or PARTIALLY_REFUNDED. On the
+   *   transition to fully refunded, the paid time is taken back: the plan duration is
+   *   subtracted from the user's expiry if they are still on that plan, dropping them to
+   *   FREE when nothing is left. Partial refunds leave the plan alone.
+   * - outcome 'failed': the money was NOT returned, so the plan stays. refund_failed_at is
+   *   set, and the status becomes REFUND_FAILED unless an earlier refund already succeeded.
+   */
+  static async recordRefund(input: {
+    transaction_reference: string;
+    refunded_amount: number;
+    fully_refunded: boolean;
+    outcome: 'processed' | 'failed';
+    planDurationDays: (plan: UserPlan) => number | null;
+  }): Promise<RecordRefundResult> {
+    await ensureSchema();
+    const tx = await getTursoClient().transaction('write');
+    try {
+      const rs = await tx.execute({
+        sql: `SELECT firebase_uid, plan, status, refunded_amount, refund_failed_at FROM payments WHERE transaction_reference = ? LIMIT 1`,
+        args: [input.transaction_reference],
+      });
+      const row = rs.rows[0] as unknown as
+        | {
+            firebase_uid: string;
+            plan: UserPlan | null;
+            status: string;
+            refunded_amount: number | null;
+            refund_failed_at: string | null;
+          }
+        | undefined;
+      if (!row) {
+        await tx.rollback();
+        return 'not_found';
+      }
+
+      const failed = input.outcome === 'failed';
+      const newStatus = input.fully_refunded
+        ? 'REFUNDED'
+        : input.refunded_amount > 0
+          ? 'PARTIALLY_REFUNDED'
+          : failed
+            ? 'REFUND_FAILED'
+            : row.status;
+      const amountChanged = Number(row.refunded_amount || 0) !== input.refunded_amount;
+      // The latest outcome wins: a failure sets the flag, a processed refund clears it.
+      const failedFlagChanged = failed ? !row.refund_failed_at : !!row.refund_failed_at;
+      if (newStatus === row.status && !amountChanged && !failedFlagChanged) {
+        await tx.rollback();
+        return 'unchanged';
+      }
+
+      const now = new Date().toISOString();
+      await tx.execute({
+        sql: `UPDATE payments
+              SET status = ?, refunded_amount = ?,
+                  refunded_at = CASE WHEN ? = 1 THEN ? ELSE refunded_at END,
+                  refund_failed_at = ?
+              WHERE transaction_reference = ?`,
+        args: [
+          newStatus,
+          input.refunded_amount,
+          amountChanged && input.refunded_amount > 0 ? 1 : 0,
+          now,
+          failed ? now : null,
+          input.transaction_reference,
+        ],
+      });
+
+      // Take back the paid time only once, on the transition to fully refunded.
+      if (newStatus === 'REFUNDED' && row.status !== 'REFUNDED' && row.plan) {
+        const userRs = await tx.execute({
+          sql: `SELECT plan, plan_expires_at FROM users WHERE firebase_uid = ? LIMIT 1`,
+          args: [row.firebase_uid],
+        });
+        const user = userRs.rows[0] as unknown as { plan: UserPlan; plan_expires_at: string | null } | undefined;
+        const days = input.planDurationDays(row.plan);
+        if (user && user.plan === row.plan && user.plan_expires_at && days) {
+          const remainingEnd = new Date(user.plan_expires_at).getTime() - days * 24 * 60 * 60 * 1000;
+          const now = new Date().toISOString();
+          if (remainingEnd <= Date.now()) {
+            await tx.execute({
+              sql: `UPDATE users SET plan = 'FREE', plan_expires_at = NULL, updated_at = ? WHERE firebase_uid = ?`,
+              args: [now, row.firebase_uid],
+            });
+          } else {
+            await tx.execute({
+              sql: `UPDATE users SET plan_expires_at = ?, updated_at = ? WHERE firebase_uid = ?`,
+              args: [new Date(remainingEnd).toISOString(), now, row.firebase_uid],
+            });
+          }
+        }
+      }
+
+      await tx.commit();
+      return 'updated';
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      if (err instanceof DatabaseError) throw err;
+      console.error('[recordRefund] transaction failed:', err);
+      throw new DatabaseError(`Refund transaction failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       tx.close();
     }

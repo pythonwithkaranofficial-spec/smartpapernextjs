@@ -17,6 +17,9 @@ interface AdminPaymentRow {
   plan: string | null;
   order_id: string | null;
   transaction_reference: string;
+  refunded_amount: number | null;
+  refunded_at: string | null;
+  refund_failed_at: string | null;
   created_at: string;
   user_email: string | null;
   user_name: string | null;
@@ -68,19 +71,31 @@ export async function GET(req: NextRequest) {
     // Payments: recent list plus totals over all successful payments.
     const payments = await queryRows<AdminPaymentRow>({
       sql: `SELECT p.id, p.firebase_uid, p.amount, p.currency, p.status, p.plan, p.order_id,
-                   p.transaction_reference, p.created_at, u.email AS user_email, u.name AS user_name
+                   p.transaction_reference, p.refunded_amount, p.refunded_at, p.refund_failed_at, p.created_at, u.email AS user_email, u.name AS user_name
             FROM payments p
             LEFT JOIN users u ON u.firebase_uid = p.firebase_uid
             ORDER BY p.created_at DESC
             LIMIT 200`,
     });
     const since30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19);
-    const totals = await queryRows<{ count: number; revenue: number | null; count30d: number; revenue30d: number | null }>({
-      sql: `SELECT COUNT(*) AS count,
-                   SUM(amount) AS revenue,
-                   SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS count30d,
-                   SUM(CASE WHEN created_at >= ? THEN amount ELSE 0 END) AS revenue30d
-            FROM payments WHERE status = 'SUCCESS'`,
+    // Revenue is net of refunds; fully refunded payments do not count as paid orders.
+    const totals = await queryRows<{
+      count: number;
+      revenue: number | null;
+      count30d: number;
+      revenue30d: number | null;
+      refundCount: number;
+      refunded: number | null;
+      refundFailed: number;
+    }>({
+      sql: `SELECT SUM(CASE WHEN status != 'REFUNDED' THEN 1 ELSE 0 END) AS count,
+                   SUM(amount - COALESCE(refunded_amount, 0)) AS revenue,
+                   SUM(CASE WHEN created_at >= ? AND status != 'REFUNDED' THEN 1 ELSE 0 END) AS count30d,
+                   SUM(CASE WHEN created_at >= ? THEN amount - COALESCE(refunded_amount, 0) ELSE 0 END) AS revenue30d,
+                   SUM(CASE WHEN COALESCE(refunded_amount, 0) > 0 THEN 1 ELSE 0 END) AS refundCount,
+                   SUM(COALESCE(refunded_amount, 0)) AS refunded,
+                   SUM(CASE WHEN refund_failed_at IS NOT NULL THEN 1 ELSE 0 END) AS refundFailed
+            FROM payments WHERE status IN ('SUCCESS', 'PARTIALLY_REFUNDED', 'REFUNDED', 'REFUND_FAILED')`,
       args: [since30d, since30d],
     });
     const t = totals[0];
@@ -102,6 +117,9 @@ export async function GET(req: NextRequest) {
           revenueInr: Number(t?.revenue || 0),
           paidOrders30d: Number(t?.count30d || 0),
           revenueInr30d: Number(t?.revenue30d || 0),
+          refunds: Number(t?.refundCount || 0),
+          refundedInr: Number(t?.refunded || 0),
+          refundsFailed: Number(t?.refundFailed || 0),
         },
       },
     });

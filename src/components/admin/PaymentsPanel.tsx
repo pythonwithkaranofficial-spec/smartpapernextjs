@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import { GlassCard } from "@/components/shared/GlassCard";
 import { Input } from "@/components/ui/input";
-import { ExternalLink, IndianRupee, Receipt, Search } from "lucide-react";
+import { ExternalLink, IndianRupee, Receipt, Search, Undo2 } from "lucide-react";
 
 export interface AdminPayment {
   id: string;
@@ -14,6 +14,9 @@ export interface AdminPayment {
   plan: string | null;
   order_id: string | null;
   transaction_reference: string;
+  refunded_amount: number | null;
+  refunded_at: string | null;
+  refund_failed_at: string | null;
   created_at: string;
   user_email: string | null;
   user_name: string | null;
@@ -24,6 +27,9 @@ export interface AdminPaymentStats {
   revenueInr: number;
   paidOrders30d: number;
   revenueInr30d: number;
+  refunds: number;
+  refundedInr: number;
+  refundsFailed: number;
 }
 
 const inr = (n: number) =>
@@ -78,11 +84,17 @@ export function PaymentsPanel({
       </div>
 
       {stats && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <StatCard label="Total Revenue" value={inr(stats.revenueInr)} />
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+          <StatCard label="Net Revenue" value={inr(stats.revenueInr)} />
           <StatCard label="Paid Orders" value={String(stats.paidOrders)} />
           <StatCard label="Revenue (30 days)" value={inr(stats.revenueInr30d)} />
           <StatCard label="Orders (30 days)" value={String(stats.paidOrders30d)} />
+          <StatCard
+            label="Refunds"
+            value={stats.refunds ? `${inr(stats.refundedInr)} · ${stats.refunds}` : inr(0)}
+            note={stats.refundsFailed ? `${stats.refundsFailed} failed` : undefined}
+            tone="refund"
+          />
         </div>
       )}
 
@@ -122,17 +134,26 @@ export function PaymentsPanel({
                     <div className="text-[11px] text-muted-foreground">{p.user_email || "Deleted account"}</div>
                   </td>
                   <td className="py-3 px-3 font-semibold">{p.plan || "—"}</td>
-                  <td className="py-3 px-3 text-right font-semibold whitespace-nowrap">{inr(Number(p.amount))}</td>
+                  <td className="py-3 px-3 text-right font-semibold whitespace-nowrap">
+                    <div className={Number(p.refunded_amount) > 0 ? "line-through text-muted-foreground" : ""}>
+                      {inr(Number(p.amount))}
+                    </div>
+                    {Number(p.refunded_amount) > 0 && (
+                      <div className="text-[11px] text-rose-400">−{inr(Number(p.refunded_amount))} refunded</div>
+                    )}
+                  </td>
                   <td className="py-3 px-3">
-                    <span
-                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                        p.status === "SUCCESS"
-                          ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30"
-                          : "bg-muted/40 text-muted-foreground"
-                      }`}
-                    >
-                      {p.status}
-                    </span>
+                    <StatusBadge status={p.status} />
+                    {p.refund_failed_at && p.status !== "REFUND_FAILED" && (
+                      <div className="mt-1">
+                        <StatusBadge status="REFUND_FAILED" />
+                      </div>
+                    )}
+                    {p.refunded_at && (
+                      <div className="mt-1 text-[10px] text-muted-foreground">
+                        {parseDbTime(p.refunded_at).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
+                      </div>
+                    )}
                   </td>
                   <td className="py-3 px-3">
                     <a
@@ -155,15 +176,43 @@ export function PaymentsPanel({
   );
 }
 
-function StatCard({ label, value }: { label: string; value: string }) {
+const STATUS_STYLES: Record<string, { label: string; className: string }> = {
+  SUCCESS: { label: "PAID", className: "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" },
+  PARTIALLY_REFUNDED: { label: "PART REFUND", className: "bg-amber-500/20 text-amber-400 border border-amber-500/30" },
+  REFUNDED: { label: "REFUNDED", className: "bg-rose-500/20 text-rose-400 border border-rose-500/30" },
+  REFUND_FAILED: { label: "REFUND FAILED", className: "bg-red-600/20 text-red-500 border border-red-600/40" },
+};
+
+function StatusBadge({ status }: { status: string }) {
+  const style = STATUS_STYLES[status] || { label: status, className: "bg-muted/40 text-muted-foreground" };
+  return <span className={`px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap ${style.className}`}>{style.label}</span>;
+}
+
+function StatCard({
+  label,
+  value,
+  note,
+  tone = "revenue",
+}: {
+  label: string;
+  value: string;
+  note?: string;
+  tone?: "revenue" | "refund";
+}) {
+  const Icon = tone === "refund" ? Undo2 : IndianRupee;
+  const iconClass =
+    tone === "refund"
+      ? "bg-rose-500/15 border-rose-500/30 text-rose-400"
+      : "bg-emerald-500/15 border-emerald-500/30 text-emerald-400";
   return (
     <GlassCard className="p-5 flex items-center gap-4">
-      <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-        <IndianRupee className="w-6 h-6" />
+      <div className={`w-12 h-12 shrink-0 rounded-2xl border flex items-center justify-center ${iconClass}`}>
+        <Icon className="w-6 h-6" />
       </div>
       <div>
         <p className="text-xs text-muted-foreground uppercase font-semibold">{label}</p>
         <p className="text-2xl font-extrabold font-heading">{value}</p>
+        {note && <p className="text-[11px] font-semibold text-red-500">{note}</p>}
       </div>
     </GlassCard>
   );

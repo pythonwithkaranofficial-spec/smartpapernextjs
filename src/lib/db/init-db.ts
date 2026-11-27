@@ -58,6 +58,9 @@ export async function initializeDatabaseSchema(): Promise<void> {
       transaction_reference TEXT UNIQUE NOT NULL,
       order_id TEXT,
       plan TEXT,
+      refunded_amount REAL DEFAULT 0,
+      refunded_at TEXT,
+      refund_failed_at TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (firebase_uid) REFERENCES users(firebase_uid) ON DELETE CASCADE
     );`,

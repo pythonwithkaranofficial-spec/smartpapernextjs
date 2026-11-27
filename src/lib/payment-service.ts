@@ -1,6 +1,6 @@
-import { UserRepository } from './db/user-repository';
+import { RecordRefundResult, UserRepository } from './db/user-repository';
 import { AppError, ValidationError } from './errors';
-import { PLAN_PRICES_INR, computePlanExpiry } from './auth/helpers';
+import { PLAN_DURATION_DAYS, PLAN_PRICES_INR, computePlanExpiry } from './auth/helpers';
 import { getRazorpayClient } from './razorpay';
 import { UserPlan } from '@/types/auth';
 
@@ -117,6 +117,36 @@ export async function applyRazorpayPayment(
     firebaseUid: ownerUid,
     plan,
   };
+}
+
+/**
+ * Syncs a payment's refund state from Razorpay (`refund.processed` / `refund.failed` webhooks).
+ * Reads the payment's cumulative `amount_refunded` from Razorpay, so re-delivered or
+ * out-of-order events always converge on the right total.
+ */
+export async function applyRazorpayRefund(
+  paymentId: string,
+  outcome: 'processed' | 'failed'
+): Promise<RecordRefundResult> {
+  let payment;
+  try {
+    payment = await getRazorpayClient().payments.fetch(paymentId);
+  } catch (rzpErr) {
+    console.error('[Razorpay Fetch Error]:', rzpErr);
+    throw new AppError('Could not read the payment from Razorpay.', 502, 'PAYMENT_GATEWAY_ERROR');
+  }
+
+  const amountPaise = Number(payment.amount) || 0;
+  const refundedPaise = Number(payment.amount_refunded) || 0;
+  const fullyRefunded = payment.refund_status === 'full' || (amountPaise > 0 && refundedPaise >= amountPaise);
+
+  return UserRepository.recordRefund({
+    transaction_reference: paymentId,
+    refunded_amount: refundedPaise / 100,
+    fully_refunded: fullyRefunded,
+    outcome,
+    planDurationDays: (plan) => PLAN_DURATION_DAYS[plan],
+  });
 }
 
 /** Rank of each plan's ongoing value, used to spot purchases that would replace a better plan. */

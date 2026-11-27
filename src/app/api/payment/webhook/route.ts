@@ -1,20 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 import { ValidationError } from "@/lib/errors";
-import { applyRazorpayPayment } from "@/lib/payment-service";
+import { applyRazorpayPayment, applyRazorpayRefund } from "@/lib/payment-service";
 
 /**
  * Razorpay server-to-server webhook. Upgrades the account even when the browser never
  * reached /api/payment/verify (tab closed, network lost, UPI app switch).
  *
  * Razorpay dashboard -> Webhooks: URL https://<your-domain>/api/payment/webhook,
- * events `payment.captured`, `payment.authorized` and `order.paid`, and a secret that
- * is also set as RAZORPAY_WEBHOOK_SECRET on the server.
+ * events `payment.captured`, `payment.authorized`, `order.paid`, `refund.processed` and
+ * `refund.failed`, and a secret that is also set as RAZORPAY_WEBHOOK_SECRET on the server.
  *
  * Responses: 2xx = done or nothing to do (Razorpay stops retrying);
  * 5xx = temporary failure (Razorpay retries).
  */
-const HANDLED_EVENTS = new Set(["payment.captured", "payment.authorized", "order.paid"]);
+const HANDLED_EVENTS = new Set(["payment.captured", "payment.authorized", "order.paid", "refund.processed", "refund.failed"]);
 
 function signatureMatches(rawBody: string, signature: string, secret: string): boolean {
   const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
@@ -38,7 +38,10 @@ export async function POST(req: NextRequest) {
 
   let event: {
     event?: string;
-    payload?: { payment?: { entity?: { id?: string; order_id?: string } } };
+    payload?: {
+      payment?: { entity?: { id?: string; order_id?: string } };
+      refund?: { entity?: { id?: string; payment_id?: string } };
+    };
   };
   try {
     event = JSON.parse(rawBody);
@@ -48,6 +51,20 @@ export async function POST(req: NextRequest) {
 
   if (!event.event || !HANDLED_EVENTS.has(event.event)) {
     return NextResponse.json({ ok: true, ignored: event.event || "unknown" });
+  }
+
+  if (event.event === "refund.processed" || event.event === "refund.failed") {
+    const outcome = event.event === "refund.processed" ? "processed" : "failed";
+    const refundedPaymentId = event.payload?.refund?.entity?.payment_id || event.payload?.payment?.entity?.id;
+    if (!refundedPaymentId) return NextResponse.json({ ok: true, ignored: "no payment" });
+    try {
+      const result = await applyRazorpayRefund(refundedPaymentId, outcome);
+      console.log(`[Razorpay Webhook] ${event.event} ${refundedPaymentId}: ${result}`);
+      return NextResponse.json({ ok: true, status: result });
+    } catch (error) {
+      console.error(`[Razorpay Webhook] ${event.event} ${refundedPaymentId} failed, Razorpay will retry:`, error);
+      return NextResponse.json({ ok: false, error: "Temporary failure" }, { status: 500 });
+    }
   }
 
   const paymentId = event.payload?.payment?.entity?.id;
