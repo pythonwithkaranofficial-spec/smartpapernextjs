@@ -8,6 +8,20 @@ import { DatabaseUser } from '@/types/db';
 import { UserRole, UserPlan } from '@/types/auth';
 import { handleApiError, AuthError, ValidationError } from '@/lib/errors';
 
+interface AdminPaymentRow {
+  id: string;
+  firebase_uid: string;
+  amount: number;
+  currency: string;
+  status: string;
+  plan: string | null;
+  order_id: string | null;
+  transaction_reference: string;
+  created_at: string;
+  user_email: string | null;
+  user_name: string | null;
+}
+
 const VALID_PLANS: UserPlan[] = ['FREE', 'PRO', 'PREMIUM', 'ENTERPRISE'];
 
 /**
@@ -51,6 +65,26 @@ export async function GET(req: NextRequest) {
 
     const papersToday = usageRows[0]?.total || 0;
 
+    // Payments: recent list plus totals over all successful payments.
+    const payments = await queryRows<AdminPaymentRow>({
+      sql: `SELECT p.id, p.firebase_uid, p.amount, p.currency, p.status, p.plan, p.order_id,
+                   p.transaction_reference, p.created_at, u.email AS user_email, u.name AS user_name
+            FROM payments p
+            LEFT JOIN users u ON u.firebase_uid = p.firebase_uid
+            ORDER BY p.created_at DESC
+            LIMIT 200`,
+    });
+    const since30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    const totals = await queryRows<{ count: number; revenue: number | null; count30d: number; revenue30d: number | null }>({
+      sql: `SELECT COUNT(*) AS count,
+                   SUM(amount) AS revenue,
+                   SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS count30d,
+                   SUM(CASE WHEN created_at >= ? THEN amount ELSE 0 END) AS revenue30d
+            FROM payments WHERE status = 'SUCCESS'`,
+      args: [since30d, since30d],
+    });
+    const t = totals[0];
+
     return NextResponse.json({
       success: true,
       data: {
@@ -61,6 +95,13 @@ export async function GET(req: NextRequest) {
           proUsers: users.filter((u) => u.plan === 'PRO').length,
           premiumUsers: users.filter((u) => u.plan === 'PREMIUM').length,
           admins: users.filter((u) => u.role === 'ADMIN').length,
+        },
+        payments,
+        paymentStats: {
+          paidOrders: Number(t?.count || 0),
+          revenueInr: Number(t?.revenue || 0),
+          paidOrders30d: Number(t?.count30d || 0),
+          revenueInr30d: Number(t?.revenue30d || 0),
         },
       },
     });

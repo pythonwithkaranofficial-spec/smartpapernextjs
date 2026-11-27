@@ -25,6 +25,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
+import { PaymentsPanel, AdminPayment, AdminPaymentStats } from "@/components/admin/PaymentsPanel";
 
 interface AdminStats {
   totalUsers: number;
@@ -38,6 +39,8 @@ export default function AdminDashboardPage() {
   const { dbUser } = useAuth();
   const [users, setUsers] = useState<DatabaseUser[]>([]);
   const [stats, setStats] = useState<AdminStats | null>(null);
+  const [payments, setPayments] = useState<AdminPayment[]>([]);
+  const [paymentStats, setPaymentStats] = useState<AdminPaymentStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [processingUid, setProcessingUid] = useState<string | null>(null);
@@ -55,6 +58,8 @@ export default function AdminDashboardPage() {
       if (json.success && json.data) {
         setUsers(json.data.users);
         setStats(json.data.stats);
+        setPayments(json.data.payments || []);
+        setPaymentStats(json.data.paymentStats || null);
       } else {
         toast.error(json.error?.message || "Failed to load admin data.");
       }
@@ -389,6 +394,8 @@ export default function AdminDashboardPage() {
                 </table>
               )}
             </GlassCard>
+
+            <PaymentsPanel payments={payments} stats={paymentStats} loading={showLoading} />
           </div>
         </ProtectedRoute>
       </main>
