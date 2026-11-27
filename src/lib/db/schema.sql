@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS payments (
   currency TEXT NOT NULL DEFAULT 'INR',
   status TEXT NOT NULL,
   transaction_reference TEXT UNIQUE NOT NULL,
+  order_id TEXT,
+  plan TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (firebase_uid) REFERENCES users(firebase_uid) ON DELETE CASCADE
 );

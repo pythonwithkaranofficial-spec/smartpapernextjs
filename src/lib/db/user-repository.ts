@@ -1,27 +1,44 @@
-import { executeSql, queryOne, queryRows } from '../turso';
+import { executeSql, getTursoClient, queryOne, queryRows } from '../turso';
+import { DatabaseError } from '../errors';
 import { DatabaseUser, PaperHistoryRecord, CreatePaperHistoryInput } from '@/types/db';
 import { UserRole, UserPlan } from '@/types/auth';
 
 let schemaEnsured: Promise<void> | null = null;
 
+const ADDITIVE_MIGRATIONS: { name: string; sql: string }[] = [
+  { name: 'users.plan_expires_at', sql: `ALTER TABLE users ADD COLUMN plan_expires_at TEXT` },
+  { name: 'payments.order_id', sql: `ALTER TABLE payments ADD COLUMN order_id TEXT` },
+  { name: 'payments.plan', sql: `ALTER TABLE payments ADD COLUMN plan TEXT` },
+];
+
 /**
  * Lazily applies additive schema migrations to existing databases (idempotent).
  * - users.plan_expires_at: expiry for time-limited paid plans (NULL = no expiry).
+ * - payments.order_id / payments.plan: which Razorpay order and plan a payment paid for.
  */
 export function ensureSchema(): Promise<void> {
   if (!schemaEnsured) {
     schemaEnsured = (async () => {
-      try {
-        await executeSql(`ALTER TABLE users ADD COLUMN plan_expires_at TEXT`);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!/duplicate column/i.test(msg)) {
-          console.warn('[ensureSchema] plan_expires_at migration skipped:', msg);
+      for (const migration of ADDITIVE_MIGRATIONS) {
+        try {
+          await executeSql(migration.sql);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/duplicate column/i.test(msg)) {
+            console.warn(`[ensureSchema] ${migration.name} migration skipped:`, msg);
+          }
         }
       }
     })();
   }
   return schemaEnsured;
+}
+
+export type ApplyPaidPlanResult = 'applied' | 'duplicate';
+
+function isUniqueViolation(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed/i.test(msg);
 }
 
 /** Placeholder email for accounts without one (phone/anonymous); keeps users.email UNIQUE NOT NULL satisfied. */
@@ -309,22 +326,79 @@ export class UserRepository {
   }
 
   /**
-   * Insert record into payments table
+   * Records a successful payment AND grants its plan in one write transaction, so a
+   * payment can never be stored without its upgrade (or applied twice).
+   * `computeExpiry` receives the user's current plan + expiry, read inside the transaction.
+   * Returns 'duplicate' if this transaction_reference was already recorded.
    */
-  static async createPayment(input: {
+  static async recordPaymentAndApplyPlan(input: {
     firebase_uid: string;
+    plan: UserPlan;
     gateway: string;
     amount: number;
-    currency?: string;
-    status: string;
+    currency: string;
     transaction_reference: string;
-  }): Promise<void> {
-    const id = crypto.randomUUID();
-    const currency = input.currency || 'INR';
-    await executeSql({
-      sql: `INSERT INTO payments (id, firebase_uid, gateway, amount, currency, status, transaction_reference, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-      args: [id, input.firebase_uid, input.gateway, input.amount, currency, input.status, input.transaction_reference],
-    });
+    order_id: string;
+    computeExpiry: (current: { plan: UserPlan; plan_expires_at: string | null }) => string | null;
+  }): Promise<ApplyPaidPlanResult> {
+    await ensureSchema();
+    const tx = await getTursoClient().transaction('write');
+    try {
+      const existing = await tx.execute({
+        sql: `SELECT 1 FROM payments WHERE transaction_reference = ? LIMIT 1`,
+        args: [input.transaction_reference],
+      });
+      if (existing.rows.length > 0) {
+        await tx.rollback();
+        return 'duplicate';
+      }
+
+      const userRs = await tx.execute({
+        sql: `SELECT plan, plan_expires_at FROM users WHERE firebase_uid = ? LIMIT 1`,
+        args: [input.firebase_uid],
+      });
+      const userRow = userRs.rows[0] as unknown as { plan: UserPlan; plan_expires_at: string | null } | undefined;
+      if (!userRow) {
+        throw new DatabaseError('No user row for this payment', 409, 'USER_NOT_FOUND');
+      }
+
+      await tx.execute({
+        sql: `INSERT INTO payments (id, firebase_uid, gateway, amount, currency, status, transaction_reference, order_id, plan, created_at)
+              VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, CURRENT_TIMESTAMP)`,
+        args: [
+          crypto.randomUUID(),
+          input.firebase_uid,
+          input.gateway,
+          input.amount,
+          input.currency,
+          input.transaction_reference,
+          input.order_id,
+          input.plan,
+        ],
+      });
+
+      const expiresAt = input.computeExpiry({
+        plan: userRow.plan,
+        plan_expires_at: userRow.plan_expires_at ?? null,
+      });
+      await tx.execute({
+        sql: `UPDATE users SET plan = ?, plan_expires_at = ?, updated_at = ? WHERE firebase_uid = ?`,
+        args: [input.plan, expiresAt, new Date().toISOString(), input.firebase_uid],
+      });
+
+      await tx.commit();
+      return 'applied';
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      // A concurrent request (browser verify vs. webhook) recorded it first.
+      if (isUniqueViolation(err)) return 'duplicate';
+      if (err instanceof DatabaseError) throw err;
+      console.error('[recordPaymentAndApplyPlan] transaction failed:', err);
+      throw new DatabaseError(
+        `Payment transaction failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      tx.close();
+    }
   }
 }

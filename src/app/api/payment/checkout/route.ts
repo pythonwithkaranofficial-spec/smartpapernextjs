@@ -2,10 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyAuthToken } from "@/lib/auth/middleware";
 import { UserPlan } from "@/types/auth";
 import { AppError, handleApiError, ValidationError } from "@/lib/errors";
-import { PLAN_PRICES_INR } from "@/lib/auth/helpers";
+import { PLAN_PRICES_INR, getCurrentUser } from "@/lib/auth/helpers";
 import { getRazorpayClient, getRazorpayCredentials } from "@/lib/razorpay";
-
-const PURCHASABLE_PLANS: UserPlan[] = ["PRO", "PREMIUM", "ENTERPRISE"];
+import { PURCHASABLE_PLANS, purchaseConflict } from "@/lib/payment-service";
 
 export async function POST(req: NextRequest) {
   try {
@@ -15,6 +14,12 @@ export async function POST(req: NextRequest) {
 
     if (!plan || !PURCHASABLE_PLANS.includes(plan)) {
       throw new ValidationError("Invalid subscription plan selected");
+    }
+
+    // Paid plans replace each other: refuse a purchase that would throw away paid time.
+    const conflict = purchaseConflict(await getCurrentUser(authContext.uid), plan);
+    if (conflict) {
+      throw new ValidationError(conflict, 409, "PLAN_CONFLICT");
     }
 
     const { keyId } = getRazorpayCredentials();

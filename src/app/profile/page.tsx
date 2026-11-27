@@ -441,6 +441,21 @@ export default function ProfilePage() {
 
   const handlePlanUpgrade = async (newPlan: UserPlan) => {
     if (newPlan === "FREE") {
+      // Switching to FREE ends a paid plan at once (no refund): make the user confirm it.
+      const paidPlan = dbUser?.plan;
+      const expiresAt = dbUser?.plan_expires_at ? new Date(dbUser.plan_expires_at) : null;
+      const hasActivePaidPlan =
+        !!paidPlan && paidPlan !== "FREE" && (!expiresAt || expiresAt.getTime() > new Date().getTime());
+      if (hasActivePaidPlan) {
+        const until = expiresAt
+          ? ` (active until ${expiresAt.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })})`
+          : "";
+        const confirmed = window.confirm(
+          `Switch to the FREE plan?\n\nYour ${paidPlan} plan${until} will end immediately and the remaining time is not refunded.`
+        );
+        if (!confirmed) return;
+      }
+
       setUpdatingPlan(newPlan);
       try {
         const token = await AuthService.getFirebaseToken();
